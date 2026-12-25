@@ -88,9 +88,20 @@ function csrf_field(): string {
     return '<input type="hidden" name="csrf" value="' . e(csrf_token()) . '">';
 }
 
+/**
+ * An empty or missing token on either side never validates. A session that has
+ * not issued a token yet (first visit, or just re-created from a remember-me
+ * cookie) must not accept a request that simply omits the field.
+ */
+function csrf_token_valid($expected, $supplied): bool {
+    return is_string($expected) && $expected !== ''
+        && is_string($supplied) && $supplied !== ''
+        && hash_equals($expected, $supplied);
+}
+
 function csrf_check(): void {
-    $supplied = (string)($_POST['csrf'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
-    if (!hash_equals($_SESSION['csrf'] ?? '', $supplied)) {
+    $supplied = $_POST['csrf'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? null;
+    if (!csrf_token_valid($_SESSION['csrf'] ?? null, $supplied)) {
         http_response_code(400);
         exit('CSRF token mismatch.');
     }
@@ -109,25 +120,45 @@ function require_post(): void {
 /* -------------------- Client IP -------------------- */
 
 function client_ip(): string {
-    $remote = $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-    $cfg    = load_config();
-    $trusted = $cfg['trusted_proxies'] ?? [];
-    if (!$trusted) {
-        return $remote;
-    }
-    foreach ($trusted as $cidr) {
-        if (ip_in_cidr($remote, $cidr)) {
-            $xff = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '';
-            if ($xff) {
-                $first = trim(explode(',', $xff)[0]);
-                if (filter_var($first, FILTER_VALIDATE_IP)) {
-                    return $first;
-                }
-            }
+    return resolve_client_ip(
+        (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'),
+        (string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''),
+        load_config()['trusted_proxies'] ?? []
+    );
+}
+
+/**
+ * Resolve the client address behind zero or more trusted proxies.
+ *
+ * Each proxy appends the address it saw, so only the right-hand end of
+ * X-Forwarded-For is trustworthy; everything to its left is whatever the
+ * client chose to send. Walk from the right, skip our own proxies, and stop
+ * at the first address that is not one of them. A malformed entry ends the
+ * walk at the last address we could vouch for.
+ */
+function resolve_client_ip(string $remote, string $forwarded_for, array $trusted): string {
+    $client = $remote;
+    $hops   = $forwarded_for === '' ? [] : array_reverse(explode(',', $forwarded_for));
+    foreach ($hops as $hop) {
+        if (!ip_in_any_cidr($client, $trusted)) {
             break;
         }
+        $hop = trim($hop);
+        if (filter_var($hop, FILTER_VALIDATE_IP) === false) {
+            break;
+        }
+        $client = $hop;
     }
-    return $remote;
+    return $client;
+}
+
+function ip_in_any_cidr(string $ip, array $cidrs): bool {
+    foreach ($cidrs as $cidr) {
+        if (ip_in_cidr($ip, (string)$cidr)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function ip_in_cidr(string $ip, string $cidr): bool {
@@ -372,6 +403,12 @@ function normalize_hostname(string $input): ?string {
 /* -------------------- Duration parsing -------------------- */
 
 /**
+ * Longest timed ban accepted. Anything longer should be permanent, and very
+ * large values overflow the database DATETIME range.
+ */
+const PBL_MAX_DURATION_YEARS = 100;
+
+/**
  * Curated list of duration shortcuts shown in the UI:
  *   s  = seconds        m = minutes        h = hours
  *   d  = days           w = weeks
@@ -391,11 +428,26 @@ function parse_duration(string $s): ?array {
         return ['seconds' => null, 'expires_at' => null, 'permanent' => true];
     }
     // 'mo' must come before 'm' in the alternation so it wins on greedy match.
-    if (!preg_match('/^(\d+)\s*(mo|s|m|h|d|w|y)?$/', $s, $matches)) {
+    // Ten digits covers 100 years in seconds and keeps the arithmetic in range.
+    if (!preg_match('/^(\d{1,10})\s*(mo|s|m|h|d|w|y)?$/', $s, $matches)) {
         return null;
     }
     $n = (int)$matches[1];
     $u = $matches[2] ?? 's';
+
+    // Fixed-seconds approximation for callers that store a duration (e.g. the
+    // settings table). For mo/y we use the average so the default-timeout
+    // setting can round-trip predictably.
+    $sec_map = [
+        's' => 1, 'm' => 60, 'h' => 3600,
+        'd' => 86400, 'w' => 604800,
+        'mo' => 2629800,   // ~30.44 days
+        'y'  => 31557600,  // 365.25 days
+    ];
+    $seconds = $n * $sec_map[$u];
+    if ($seconds > PBL_MAX_DURATION_YEARS * $sec_map['y']) {
+        return null;
+    }
 
     // Calendar-accurate expiry via DateInterval
     $now = new DateTimeImmutable('now', new DateTimeZone('UTC'));
@@ -414,18 +466,8 @@ function parse_duration(string $s): ?array {
         return null;
     }
 
-    // Fixed-seconds approximation for callers that store a duration (e.g. the
-    // settings table). For mo/y we use the average so the default-timeout
-    // setting can round-trip predictably.
-    $sec_map = [
-        's' => 1, 'm' => 60, 'h' => 3600,
-        'd' => 86400, 'w' => 604800,
-        'mo' => 2629800,   // ~30.44 days
-        'y'  => 31557600,  // 365.25 days
-    ];
-
     return [
-        'seconds'    => $n * $sec_map[$u],
+        'seconds'    => $seconds,
         'expires_at' => $expiry->format('Y-m-d H:i:s'),
         'permanent'  => false,
     ];
@@ -731,6 +773,18 @@ function flash_render(): string {
 }
 
 /* -------------------- Login protection policy -------------------- */
+
+/**
+ * Is a lockout still running? locked_until is stored in UTC, so it has to be
+ * read as UTC no matter what date.timezone PHP is configured with.
+ */
+function lockout_active(?string $locked_until_utc, ?int $now = null): bool {
+    if ($locked_until_utc === null || $locked_until_utc === '') {
+        return false;
+    }
+    $until = strtotime($locked_until_utc . ' UTC');
+    return $until !== false && $until > ($now ?? time());
+}
 
 /**
  * Single source of truth for the effective brute-force policy.

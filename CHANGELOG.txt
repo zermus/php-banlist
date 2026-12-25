@@ -19,6 +19,33 @@ URLs stable and makes rollback a one-command operation.
 Nothing yet.
 
 
+[0.6.2] - 2026-12-25
+--------------------
+
+Security and reliability release. NO schema changes: upgrading from 0.6 or
+0.6.1 is a file swap; re-running install.php is not required. Everyone has to
+log in once after the upgrade.
+
+Security
+........
+- Behind trusted_proxies, the client address is now taken from the right-hand
+  end of X-Forwarded-For, skipping listed proxies. With several proxies in a
+  chain, list every one of them.
+- install.php changes nothing until the new setup_key from config.php is
+  entered, and logs database errors instead of showing them to visitors.
+- Changing or resetting a password now ends that user's other live sessions,
+  not only their remembered devices.
+- CSRF checks reject empty and missing tokens in every case.
+- Failed logins take similar time whether or not the username exists.
+
+Fixed
+.....
+- Account lockouts last the configured time whatever timezone PHP uses.
+- Timed bans are limited to 100 years, and over-long reasons are refused with
+  a message instead of causing a server error.
+- Release archives use standard file permissions regardless of the build host.
+
+
 [0.6.1] - 2026-09-18
 --------------------
 

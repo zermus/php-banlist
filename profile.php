@@ -45,12 +45,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newhash = password_hash($new1, password_algo_default());
             db()->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
                 ->execute([$newhash, (int)$u['id']]);
+            // Every other live session stops matching the new password and is
+            // signed out on its next request; keep this one going.
+            session_regenerate_id(true);
+            $_SESSION['pw_fp'] = password_fingerprint($newhash);
             // Changing the password invalidates persistent logins on every
             // OTHER device; the device making the change keeps its token.
             $burned = remember_revoke_others((int)$u['id']);
             audit_log_write((int)$u['id'], $u['username'], 'self_password_change', null,
                             $burned > 0 ? "revoked_remember_tokens={$burned}" : null);
-            flash('ok', 'Password updated.' . ($burned > 0 ? " Signed out {$burned} other remembered device(s)." : ''));
+            flash('ok', 'Password updated. Any other sessions have been signed out.');
         }
     }
 

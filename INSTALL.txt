@@ -17,8 +17,8 @@ any previous version; a symlink named `php-banlist` points to the
 active release. This makes rollback a one-command symlink re-point.
 
     cd /path/to/document-root
-    tar xzf php-banlist-0.6.1.tar.gz
-    sudo ln -s php-banlist-0.6.1 php-banlist
+    tar xzf php-banlist-0.6.2.tar.gz
+    sudo ln -s php-banlist-0.6.2 php-banlist
     cd php-banlist
     sudo chown -R apache:apache .
     sudo find . -type d -exec chmod 750 {} \;
@@ -49,11 +49,19 @@ when upgrading:
 ---------
 
     sudo cp config.example.php config.php
-    sudo $EDITOR config.php           # set db.pass
+    openssl rand -hex 24              # a value for setup_key
+    sudo $EDITOR config.php           # set db.pass and setup_key
     sudo chown root:apache config.php
     sudo chmod 640 config.php
 
 base_path is auto-detected; no need to set it.
+
+setup_key unlocks install.php (section 5). It must be at least 16
+characters. You can clear it again once the install is finished.
+
+Behind a reverse proxy, list every proxy in the chain in
+trusted_proxies. The client is taken to be the last X-Forwarded-For
+address that is not one of them.
 
 
 4. APACHE
@@ -107,9 +115,11 @@ Adjust the ownership commands from section 1 to your php-fpm user
 ------------
 
 Open https://your-server/php-banlist/install.php in a browser.
-install.php applies any pending migrations from sql/migrations/ and
-prompts for the first superadmin. It auto-locks once a user exists and
-nothing is pending. Delete the file afterward:
+Enter the setup_key from config.php and choose the first superadmin's
+name and password. install.php then applies the migrations from
+sql/migrations/ and creates the account; it changes nothing until the
+key is accepted. It auto-locks once a user exists and nothing is
+pending. Delete the file afterward:
 
     sudo rm install.php
 
@@ -150,25 +160,28 @@ Extract the new version next to the old one, carry your config.php
 forward, re-point the symlink, then re-run install.php to apply any
 new migrations.
 
-0.6.1 ships NO schema changes, so upgrading from 0.6 is just the file
-swap below — re-running install.php is harmless but not required. IPv4/IPv6 /0
+0.6.2 ships NO schema changes, so upgrading from 0.6 or 0.6.1 is just the
+file swap below; install.php is not required. Everyone has to log in once
+after the upgrade. If you use trusted_proxies with more than one proxy in the
+chain, make sure all of them are listed. IPv4/IPv6 /0
 and unspecified targets are rejected and suppressed from feeds unless a
 superadmin explicitly enables them; even then, every addition requires the
 one-use web confirmation or exact API override. Superadmins can adjust these
 controls on the settings page. (Upgrading from 0.3 or earlier still needs
-install.php for migration 0003; make sure the DB user has DDL privileges at
-that moment — see section 2 if you revoked them after the last install.)
+install.php for migration 0003: add a setup_key to your existing config.php
+first, and make sure the DB user has DDL privileges at that moment — see
+section 2 if you revoked them after the last install.)
 
     cd /path/to/document-root
-    tar xzf php-banlist-0.6.1.tar.gz                # adjust version
-    sudo cp php-banlist/config.php php-banlist-0.6.1/
-    sudo chown -R apache:apache php-banlist-0.6.1
-    sudo find php-banlist-0.6.1 -type d -exec chmod 750 {} \;
-    sudo find php-banlist-0.6.1 -type f -exec chmod 640 {} \;
-    sudo ln -sfn php-banlist-0.6.1 php-banlist      # atomic swap
+    tar xzf php-banlist-0.6.2.tar.gz                # adjust version
+    sudo cp php-banlist/config.php php-banlist-0.6.2/
+    sudo chown -R apache:apache php-banlist-0.6.2
+    sudo find php-banlist-0.6.2 -type d -exec chmod 750 {} \;
+    sudo find php-banlist-0.6.2 -type f -exec chmod 640 {} \;
+    sudo ln -sfn php-banlist-0.6.2 php-banlist      # atomic swap
 
-If migrations are pending, open install.php in your browser to apply
-them. Delete install.php afterward.
+If migrations are pending, open install.php in your browser and enter
+your setup_key to apply them. Delete install.php afterward.
 
 New in 0.5: Nginx is now a supported web server (see section 4b and
 nginx.conf.example). Also note logout is now a POST — if you scripted
@@ -176,7 +189,7 @@ GET /logout.php anywhere, that request now just redirects.
 
 To roll back, just point the symlink at the previous version:
 
-    sudo ln -sfn php-banlist-0.6 php-banlist        # the prior release
+    sudo ln -sfn php-banlist-0.6.1 php-banlist      # the prior release
 
 (If the newer version's migrations are incompatible with the older
 code, restore your pre-upgrade SQL dump first.)

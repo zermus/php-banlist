@@ -97,6 +97,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $hash = password_hash($pw, password_algo_default());
                 db()->prepare('UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?')
                     ->execute([$hash, $id]);
+                // The user's live sessions no longer match the new password and
+                // end on their next request. Resetting your own keeps this one.
+                if ($id === (int)$u['id']) {
+                    session_regenerate_id(true);
+                    $_SESSION['pw_fp'] = password_fingerprint($hash);
+                }
                 // An admin-side reset implies the old credential can no
                 // longer be trusted: burn ALL of the user's persistent
                 // logins (unlike a self-service change, no device is spared).
@@ -204,7 +210,7 @@ include __DIR__ . '/private/header.php';
           <?= $row['last_login'] ? e(format_local($row['last_login'])) : 'never' ?>
           <?php if ($row['last_login_ip']): ?><br><?= e($row['last_login_ip']) ?><?php endif; ?>
         </td>
-        <td><?= $row['locked_until'] && strtotime($row['locked_until']) > time() ? 'yes' : 'no' ?></td>
+        <td><?= lockout_active($row['locked_until']) ? 'yes' : 'no' ?></td>
         <td class="actions">
           <form method="post" class="inline">
             <?= csrf_field() ?>

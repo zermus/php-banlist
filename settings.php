@@ -13,7 +13,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } else {
         $parsed = parse_duration($dur);
         if ($parsed === null) {
-            flash('error', 'Bad duration. Use 30m, 2h, 7d, 1mo, 1y, or p.');
+            flash('error', 'Bad duration. Use 30m, 2h, 7d, 1mo, 1y (100y at most), or p.');
             header('Location: ' . $base . '/settings.php');
             exit;
         }
