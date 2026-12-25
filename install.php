@@ -2,8 +2,11 @@
 /**
  * Install / upgrade script.
  *
- *  - On a fresh DB: applies every migration in sql/migrations/, then asks
- *    you to create the initial superadmin.
+ * Nothing is changed until you enter the setup_key from config.php, so a
+ * visitor who finds this page before you do cannot claim the install.
+ *
+ *  - On a fresh DB: applies every migration in sql/migrations/ and creates
+ *    the initial superadmin.
  *  - On an existing DB with pending migrations: applies the new migrations
  *    and shows what was done.
  *  - On a DB that was set up by hand from an old schema.sql before this
@@ -23,24 +26,96 @@ $cfg           = load_config();
 $min_length    = (int)($cfg['passwords']['min_length'] ?? 14);
 $require_mixed = !empty($cfg['passwords']['require_mixed']);
 
+$setup_key     = $cfg['setup_key'] ?? '';
+$migrations    = __DIR__ . '/sql/migrations';
+
 $err_msg   = null;   // shown as red
 $ok_msg    = null;   // shown as green
 $show_form = false;
-$migration_info = null;
+$state     = null;
 
-/* -------------------- Step 1: connect + migrate -------------------- */
+header('Cache-Control: no-store, max-age=0');
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+
+/* -------------------- Step 1: look, change nothing -------------------- */
 
 try {
-    $pdo = db();
+    $state = installer_state($migrations);
 } catch (Throwable $e) {
+    // Anyone can load this page, so the details go to the server log only.
+    error_log('php-banlist install: ' . $e->getMessage());
     http_response_code(500);
-    $err_msg = "Could not connect to the database. Verify config.php has the correct "
-             . "credentials and the database exists. PDO error: " . $e->getMessage();
+    $err_msg = "Could not read the database. Verify config.php has the correct credentials "
+             . "and the database exists. The exact error is in the PHP error log.";
 }
 
-if (!$err_msg) {
+if ($state && $state['users'] > 0 && !$state['pending']) {
+    // Already installed and nothing to apply: lock.
+    http_response_code(403);
+    ?>
+<!doctype html><meta charset=utf-8>
+<title>install :: php-banlist</title>
+<style>
+body{font-family:"Fira Code",monospace;background:#0a0e0a;color:#cfe5d2;max-width:560px;margin:60px auto;padding:24px;border:1px solid #1f3a23;border-radius:4px;line-height:1.5}
+h1{color:#39ff14;margin:0 0 14px;font-size:18px}
+.msg{padding:10px 14px;background:#0e140e;border:1px solid #1f3a23;border-radius:3px;margin:8px 0;font-size:13px;color:#39ff14}
+</style>
+<h1>php-banlist install <span style="color:#7aa07f;font-size:12px;">v<?= e(PHPBANLIST_VERSION) ?></span></h1>
+<div class="msg">Already installed and up to date. Delete install.php from disk.</div>
+    <?php
+    exit;
+}
+
+$need_admin = $state && $state['users'] === 0;
+
+if ($state && !setup_key_configured($setup_key)) {
+    $err_msg = "Set 'setup_key' in config.php to a random value of at least " . PBL_SETUP_KEY_MIN
+             . " characters, then reload this page. For example, use the output of:\n\n"
+             . "  openssl rand -hex 24";
+} elseif ($state) {
+    $show_form = true;
+}
+
+/* -------------------- Step 2: check the request -------------------- */
+
+$username = '';
+$proceed  = false;
+
+if ($show_form && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    $posted    = static fn(string $k): string => is_string($_POST[$k] ?? null) ? $_POST[$k] : '';
+    $username  = trim($posted('username'));
+    $password  = $posted('password');
+    $password2 = $posted('password_confirm');
+
+    if (!setup_key_valid($setup_key, $_POST['setup_key'] ?? null)) {
+        usleep(random_int(300000, 600000));
+        http_response_code(403);
+        $err_msg = 'Setup key does not match config.php.';
+    } elseif ($need_admin && !preg_match('/^[A-Za-z0-9_.\-]{2,64}$/D', $username)) {
+        $err_msg = 'Username: 2-64 chars [A-Za-z0-9_.-]';
+    } elseif ($need_admin && $password !== $password2) {
+        $err_msg = 'Passwords do not match.';
+    } elseif ($need_admin && ($policy_err = validate_password_policy($password)) !== null) {
+        $err_msg = $policy_err;
+    } else {
+        $proceed = true;
+    }
+}
+
+/* -------------------- Step 3: migrate (setup key accepted) ------------- */
+
+if ($proceed) {
     try {
-        $migration_info = run_pending_migrations(__DIR__ . '/sql/migrations');
+        $migration_info = run_pending_migrations($migrations);
+        $status_parts = [];
+        if ($migration_info['baselined']) {
+            $status_parts[] = "Detected existing database; marked initial schema as baseline.";
+        }
+        if ($migration_info['applied']) {
+            $status_parts[] = "Applied migrations: " . implode(', ', $migration_info['applied']) . ".";
+        }
+        $ok_msg = implode(' ', $status_parts);
     } catch (PDOException $e) {
         $code = $e->errorInfo[1] ?? null;
         // 1142 = ER_TABLEACCESS_DENIED_ERROR (CREATE/INSERT/etc on a table)
@@ -58,7 +133,7 @@ if (!$err_msg) {
                         . "ON `{$dbname}`.* FROM '{$dbuser}'@'localhost';";
             $err_msg = "The MySQL user used by php-banlist does not have permission "
                      . "to apply schema changes. To run migrations, grant the DDL "
-                     . "privileges below, refresh this page, then optionally revoke "
+                     . "privileges below, submit this form again, then optionally revoke "
                      . "them again afterward.\n\n"
                      . "Grant (run as root or another privileged account):\n"
                      . "  {$grant_sql}\n\n"
@@ -74,75 +149,23 @@ if (!$err_msg) {
     }
 }
 
-/* -------------------- Step 2: decide what to show -------------------- */
+/* -------------------- Step 4: create the first superadmin -------------- */
 
-$user_count = 0;
-if (!$err_msg) {
-    try {
-        $user_count = (int)$pdo->query('SELECT COUNT(*) c FROM users')->fetch()['c'];
-    } catch (Throwable $e) {
-        $err_msg = "Could not count users: " . $e->getMessage();
+if ($proceed && !$err_msg) {
+    $show_form = false;
+    if ($need_admin) {
+        try {
+            $hash = password_hash($password, password_algo_default());
+            db()->prepare('INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)')
+                ->execute([$username, $hash, 'superadmin']);
+            $ok_msg = trim($ok_msg . " Created superadmin '{$username}'.");
+        } catch (Throwable $e) {
+            error_log('php-banlist install: ' . $e->getMessage());
+            $err_msg = 'Could not create the superadmin. The exact error is in the PHP error log.';
+        }
     }
-}
-
-if (!$err_msg) {
-    // Build a status banner from what just happened
-    $status_parts = [];
-    if ($migration_info['applied']) {
-        $status_parts[] = "Applied migrations: " . implode(', ', $migration_info['applied']) . ".";
-    }
-    if ($migration_info['baselined']) {
-        $status_parts[] = "Detected existing database; marked initial schema as baseline.";
-    }
-    if ($status_parts) {
-        $ok_msg = implode(' ', $status_parts);
-    }
-
-    // Decide whether to show the create-superadmin form, the "already
-    // installed" lock page, or both messages.
-    if ($user_count === 0) {
-        // Fresh DB (or never created the first admin): show the form.
-        $show_form = true;
-    } elseif (!$migration_info['applied'] && !$migration_info['baselined']) {
-        // Already installed and nothing changed: auto-lock.
-        http_response_code(403);
-        ?>
-<!doctype html><meta charset=utf-8>
-<title>install :: php-banlist</title>
-<style>
-body{font-family:"Fira Code",monospace;background:#0a0e0a;color:#cfe5d2;max-width:560px;margin:60px auto;padding:24px;border:1px solid #1f3a23;border-radius:4px;line-height:1.5}
-h1{color:#39ff14;margin:0 0 14px;font-size:18px}
-.msg{padding:10px 14px;background:#0e140e;border:1px solid #1f3a23;border-radius:3px;margin:8px 0;font-size:13px;color:#39ff14}
-</style>
-<h1>php-banlist install <span style="color:#7aa07f;font-size:12px;">v<?= e(PHPBANLIST_VERSION) ?></span></h1>
-<div class="msg">Already installed and up to date. Delete install.php from disk.</div>
-        <?php
-        exit;
-    }
-    // Otherwise (user exists AND migrations were just applied): fall through
-    // with $ok_msg set, $show_form stays false. The page will render the
-    // status and the "delete this file" note.
-}
-
-/* -------------------- Step 3: handle the create-superadmin POST -------- */
-
-if (!$err_msg && $_SERVER['REQUEST_METHOD'] === 'POST' && $user_count === 0) {
-    $username  = trim((string)($_POST['username'] ?? ''));
-    $password  = (string)($_POST['password'] ?? '');
-    $password2 = (string)($_POST['password_confirm'] ?? '');
-
-    if (!preg_match('/^[A-Za-z0-9_.\-]{2,64}$/', $username)) {
-        $err_msg = 'Username: 2-64 chars [A-Za-z0-9_.-]';
-    } elseif ($password !== $password2) {
-        $err_msg = 'Passwords do not match.';
-    } elseif (($policy_err = validate_password_policy($password)) !== null) {
-        $err_msg = $policy_err;
-    } else {
-        $hash = password_hash($password, password_algo_default());
-        $pdo->prepare('INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)')
-            ->execute([$username, $hash, 'superadmin']);
-        $ok_msg = "OK. Created superadmin '{$username}'. Delete install.php now.";
-        $show_form = false;
+    if (!$err_msg) {
+        $ok_msg = trim($ok_msg . ' Delete install.php now.');
     }
 }
 
@@ -171,7 +194,7 @@ button{margin-top:18px;background:transparent;color:var(--accent);border-color:#
 button:hover:not(:disabled){background:rgba(57,255,20,.08);}
 button:disabled{opacity:.4;cursor:not-allowed;}
 .msg{padding:10px 14px;background:var(--bg-2);border:1px solid var(--border);border-radius:3px;
-     margin:0 0 12px;font-size:13px;}
+     margin:0 0 12px;font-size:13px;white-space:pre-wrap;}
 .msg.ok{color:var(--accent);border-color:rgba(57,255,20,.3);}
 .msg.error{color:var(--error);border-color:rgba(255,92,78,.3);}
 .checklist{list-style:none;padding:10px 14px;margin:8px 0 0;background:var(--bg-2);
@@ -198,8 +221,16 @@ button:disabled{opacity:.4;cursor:not-allowed;}
 
 <?php if ($show_form): ?>
 <form method="post" autocomplete="off" novalidate id="install-form">
+  <label for="setup_key">setup key (from config.php)</label>
+  <input type="password" id="setup_key" name="setup_key" required maxlength="256" autocomplete="off">
+<?php if (!$need_admin): ?>
+  <div class="msg" style="margin-top:14px">Pending migrations: <?= e(implode(', ', $state['pending'])) ?>.</div>
+  <button type="submit">apply migrations</button>
+</form>
+<?php else: ?>
+
   <label for="username">superadmin username</label>
-  <input type="text" id="username" name="username" required
+  <input type="text" id="username" name="username" required value="<?= e($username) ?>"
          pattern="[A-Za-z0-9_.\-]{2,64}" maxlength="64"
          autocapitalize="off" autocorrect="off" spellcheck="false">
 
@@ -270,6 +301,7 @@ button:disabled{opacity:.4;cursor:not-allowed;}
   run();
 })();
 </script>
+<?php endif; ?>
 <?php endif; ?>
 
 <p class="note">After success, delete this file from disk.</p>

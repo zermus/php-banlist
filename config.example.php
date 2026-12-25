@@ -19,6 +19,12 @@ return [
         // 'socket' => '/var/run/mysqld/mysqld.sock',
     ],
 
+    // Unlocks install.php. Required to create the first superadmin or apply
+    // migrations, so nobody else can finish the setup before you do. Use a
+    // random value of at least 16 characters, e.g. from: openssl rand -hex 24
+    // Safe to clear again once the install or upgrade is done.
+    'setup_key' => '',
+
     // Site
     'site' => [
         // base_path is auto-detected from $_SERVER['SCRIPT_NAME'] by default.
@@ -103,7 +109,9 @@ return [
     ],
 
     // Trust X-Forwarded-For and X-Forwarded-Proto from these proxies (CIDR).
-    // Empty = ignore both headers.
+    // Empty = ignore both headers. X-Forwarded-For is read from the right:
+    // the client is the first address that is not listed here, so with several
+    // proxies in a chain, list every one of them.
     'trusted_proxies' => [
         // '127.0.0.1/32',
     ],

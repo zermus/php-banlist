@@ -1,7 +1,7 @@
 php-banlist
 ===========
 
-Version 0.6.1. Self-hosted manager for dynamic firewall banlists.
+Version 0.6.2. Self-hosted manager for dynamic firewall banlists.
 Two feed URLs (rewritten by the web server to list.php):
 
   <base>/IP-list.txt    one IPv4/IPv6 address or CIDR per line
@@ -45,8 +45,8 @@ FEATURES
     self-service revocation on the profile page
   - UI-tunable idle session timeout (separate from the absolute TTL)
   - Audit log of all admin actions
-  - Migration system: install.php applies sql/migrations/*.sql and
-    auto-locks once done
+  - Migration system: install.php applies sql/migrations/*.sql once you
+    enter the setup_key from config.php, and auto-locks once done
 
 
 LAYOUT

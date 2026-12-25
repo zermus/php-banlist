@@ -7,7 +7,7 @@
 # Run from the project root on a machine with tar (and gh for --publish).
 set -euo pipefail
 
-VERSION="0.6.1"
+VERSION="0.6.2"
 STAGE="php-banlist-${VERSION}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 OUT="${ROOT}/releases"
@@ -30,6 +30,10 @@ cp -- .htaccess nginx.conf.example README.txt INSTALL.txt CHANGELOG.txt LICENSE 
 
 # Scrub anything that shouldn't ship.
 find "$DEST" -name '.DS_Store' -delete 2>/dev/null || true
+
+# Don't inherit a restrictive umask from the build host.
+find "$DEST" -type d -exec chmod 0755 {} +
+find "$DEST" -type f -exec chmod 0644 {} +
 
 mkdir -p "$OUT"
 echo ">> Creating ${OUT}/${STAGE}.tar.gz ..."

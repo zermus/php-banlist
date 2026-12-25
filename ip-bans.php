@@ -35,6 +35,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $confirmed_warnings = [];
         }
 
+        if (mb_strlen($reason) > 255) {
+            flash('error', 'Nothing added; reason is too long (max 255 characters).');
+            header('Location: ' . $base . '/ip-bans.php' . list_state_qs());
+            exit;
+        }
+
         $guardrails = cidr_guardrails();
         $lines = preg_split('/[\r\n,]+/', $raw) ?: [];
         $preflight = ip_ban_preflight($lines, $guardrails);
@@ -101,7 +107,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $duration = parse_duration($dur_in);
             if ($duration === null) {
-                flash('error', 'Bad duration. Use 30m, 2h, 7d, 1mo, 1y, or p.');
+                flash('error', 'Bad duration. Use 30m, 2h, 7d, 1mo, 1y (100y at most), or p.');
                 header('Location: ' . $base . '/ip-bans.php' . list_state_qs());
                 exit;
             }

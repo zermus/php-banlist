@@ -98,6 +98,7 @@ a compromised UI session cannot loosen:
 - `login_protection` per-IP brute-force floor (`per_ip_max_attempts`,
   `per_ip_window_min`) — a hard floor; `login_policy()` merges it with the
   UI-tunable per-account thresholds.
+- `setup_key` — unlocks `install.php`, which changes nothing without it.
 - `db`, `passwords` policy, `retention`, `trusted_proxies`, `list_acl`,
   `api_acl`, `site`, `session` (absolute_ttl, regen_every).
 
@@ -123,7 +124,9 @@ operational knob → settings table.
 - **Asymmetry between self-service password change and admin reset is
   intentional:** self-service change revokes *other* devices' remember tokens
   but spares the current device; admin reset of another user revokes *all* of
-  that user's tokens (spares none).
+  that user's tokens (spares none). Live sessions follow the same rule: the
+  session stores a fingerprint of the password hash (`pw_fp`), so any password
+  change ends every session except the one that made it.
 
 ## Layout & structure
 

@@ -9,10 +9,10 @@ declare(strict_types=1);
  * Application version. Bumped on each release. Pre-1.0 = testing/unstable;
  * minor bumps may include schema migrations and breaking changes.
  */
-const PBL_VERSION = '0.6.1';
+const PBL_VERSION = '0.6.2';
 
 if (!defined('PHPBANLIST_VERSION')) {
-    define('PHPBANLIST_VERSION', '0.6.1');
+    define('PHPBANLIST_VERSION', '0.6.2');
 }
 
 /**
@@ -145,6 +145,49 @@ function ensure_migrations_table(PDO $pdo): void {
             applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     ");
+}
+
+/** Shortest setup_key install.php accepts. */
+const PBL_SETUP_KEY_MIN = 16;
+
+/** Has the operator set a usable setup_key in config.php? */
+function setup_key_configured($configured): bool {
+    return is_string($configured) && strlen($configured) >= PBL_SETUP_KEY_MIN;
+}
+
+function setup_key_valid($configured, $supplied): bool {
+    return setup_key_configured($configured)
+        && is_string($supplied)
+        && hash_equals($configured, $supplied);
+}
+
+/**
+ * Read-only look at the database for install.php: how many users exist and
+ * which migrations are still to be applied. Changes nothing.
+ */
+function installer_state(string $migrations_dir): array {
+    $pdo   = db();
+    $fetch = static function (string $sql) use ($pdo): array {
+        try {
+            return $pdo->query($sql)->fetchAll(PDO::FETCH_COLUMN);
+        } catch (PDOException $e) {
+            // 1146 = ER_NO_SUCH_TABLE: a database that is not set up yet
+            if (($e->errorInfo[1] ?? null) === 1146) {
+                return [];
+            }
+            throw $e;
+        }
+    };
+
+    $users   = (int)($fetch('SELECT COUNT(*) FROM users')[0] ?? 0);
+    $applied = $fetch('SELECT version FROM schema_migrations');
+    $known   = [];
+    foreach (glob($migrations_dir . '/*.sql') ?: [] as $file) {
+        $known[] = basename($file, '.sql');
+    }
+    sort($known);
+
+    return ['users' => $users, 'pending' => array_values(array_diff($known, $applied))];
 }
 
 /**

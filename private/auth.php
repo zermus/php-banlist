@@ -26,6 +26,35 @@ function session_reset_auth(): void {
     session_regenerate_id(true);
 }
 
+/**
+ * Fingerprint tying a session to the password it was created with. It is kept
+ * in the session and compared on every request, so changing or resetting a
+ * password ends every other live session for that account.
+ */
+function password_fingerprint(string $password_hash): string {
+    return hash('sha256', $password_hash);
+}
+
+/** Start an authenticated session for a user whose credentials were checked. */
+function session_establish(int $user_id, string $password_hash): void {
+    session_regenerate_id(true);
+    $_SESSION['uid']           = $user_id;
+    $_SESSION['pw_fp']         = password_fingerprint($password_hash);
+    $_SESSION['started']       = time();
+    $_SESSION['last_regen']    = time();
+    $_SESSION['last_activity'] = time();
+    $_SESSION['ua_hash']       = hash('sha256', $_SERVER['HTTP_USER_AGENT'] ?? '');
+}
+
+/** Does the current session still match the account's password? */
+function session_password_current(): bool {
+    $stmt = db()->prepare('SELECT password_hash FROM users WHERE id = ?');
+    $stmt->execute([(int)$_SESSION['uid']]);
+    $hash = $stmt->fetchColumn();
+    return is_string($hash)
+        && hash_equals(password_fingerprint($hash), (string)($_SESSION['pw_fp'] ?? ''));
+}
+
 function session_boot(): void {
     if (session_status() === PHP_SESSION_ACTIVE) {
         return;
@@ -69,6 +98,10 @@ function session_boot(): void {
         if (!$expired && $idle_max > 0
             && !empty($_SESSION['last_activity'])
             && ($now - (int)$_SESSION['last_activity']) > $idle_max) {
+            $expired = true;
+        }
+        // Password changed elsewhere (or the account is gone)
+        if (!$expired && !session_password_current()) {
             $expired = true;
         }
 
@@ -191,14 +224,15 @@ function attempt_login(string $username, string $password, bool $remember = fals
     $lock_min = $pol['lockout_minutes'];
 
     if (!$user) {
-        // Dummy verify to even out timing
-        password_verify($password, '$2y$12$abcdefghijklmnopqrstuuQ8WXTjqVuYkVZl0gw6OUOnE6c4yJh2.G');
+        // Do the same work as a real check so timing does not reveal whether
+        // the username exists.
+        password_hash($password, password_algo_default());
         record_attempt($ip, $username, false);
         return false;
     }
 
     // Account lockout window
-    if ($user['locked_until'] && strtotime($user['locked_until']) > time()) {
+    if (lockout_active($user['locked_until'])) {
         record_attempt($ip, $username, false);
         return false;
     }
@@ -221,19 +255,14 @@ function attempt_login(string $username, string $password, bool $remember = fals
         $new_hash = password_hash($password, password_algo_default());
         db()->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
             ->execute([$new_hash, $user['id']]);
+        $user['password_hash'] = $new_hash;
     }
 
     // Reset counters, stamp login
     db()->prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login = UTC_TIMESTAMP(), last_login_ip = ? WHERE id = ?')
         ->execute([$ip, $user['id']]);
 
-    // Establish session
-    session_regenerate_id(true);
-    $_SESSION['uid']           = (int)$user['id'];
-    $_SESSION['started']       = time();
-    $_SESSION['last_regen']    = time();
-    $_SESSION['last_activity'] = time();
-    $_SESSION['ua_hash']       = hash('sha256', $_SERVER['HTTP_USER_AGENT'] ?? '');
+    session_establish((int)$user['id'], (string)$user['password_hash']);
 
     if ($remember) {
         remember_issue((int)$user['id']);
@@ -365,7 +394,7 @@ function remember_login_from_cookie(): bool {
     }
 
     // User must still exist
-    $ustmt = db()->prepare('SELECT id, username FROM users WHERE id = ?');
+    $ustmt = db()->prepare('SELECT id, username, password_hash FROM users WHERE id = ?');
     $ustmt->execute([(int)$row['user_id']]);
     $user = $ustmt->fetch();
     if (!$user) {
@@ -386,13 +415,7 @@ function remember_login_from_cookie(): bool {
     $ttl_left = strtotime($row['expires_at'] . ' UTC') - time();
     remember_set_cookie($new_selector . ':' . $new_validator, time() + max(60, $ttl_left));
 
-    // Establish the session
-    session_regenerate_id(true);
-    $_SESSION['uid']           = (int)$user['id'];
-    $_SESSION['started']       = time();
-    $_SESSION['last_regen']    = time();
-    $_SESSION['last_activity'] = time();
-    $_SESSION['ua_hash']       = hash('sha256', $_SERVER['HTTP_USER_AGENT'] ?? '');
+    session_establish((int)$user['id'], (string)$user['password_hash']);
 
     audit_log_write((int)$user['id'], $user['username'], 'login_remember', $user['username'], null);
     return true;

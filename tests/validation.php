@@ -154,6 +154,68 @@ foreach (['10.0.0.0/-1', '10.0.0.0/33', '10.0.0.0/nope'] as $cidr) {
 }
 expect_same('reject IPv6 ACL /129', false, ip_in_cidr('2001:db8::1', '2001:db8::/129'));
 
+// Client address behind proxies: only the right-hand end of the header counts.
+$proxies = ['10.0.0.0/8', '2001:db8:ffff::/48'];
+$xff_cases = [
+    'no proxies configured ignores header' => ['10.0.0.1', '10.0.0.1', '198.51.100.9', []],
+    'untrusted peer ignores header'        => ['198.51.100.9', '198.51.100.9', '203.0.113.1', $proxies],
+    'trusted peer without header'          => ['10.0.0.1', '10.0.0.1', '', $proxies],
+    'single proxy'                         => ['198.51.100.9', '10.0.0.1', '198.51.100.9', $proxies],
+    'client-supplied prefix is ignored'    => ['198.51.100.9', '10.0.0.1', '203.0.113.1, 198.51.100.9', $proxies],
+    'forged internal prefix is ignored'    => ['198.51.100.9', '10.0.0.1', '10.0.0.7, 198.51.100.9', $proxies],
+    'chain of trusted proxies'             => ['198.51.100.9', '10.0.0.1', '203.0.113.1, 198.51.100.9, 10.0.0.2', $proxies],
+    'malformed last entry keeps the peer'  => ['10.0.0.1', '10.0.0.1', '198.51.100.9, nonsense', $proxies],
+    'malformed entry behind a proxy'       => ['10.0.0.2', '10.0.0.1', 'nonsense, 10.0.0.2', $proxies],
+    'IPv6 client and proxy'                => ['2001:db8::5', '2001:db8:ffff::1', '::1, 2001:db8::5', $proxies],
+];
+foreach ($xff_cases as $label => [$expected, $remote, $header, $trusted]) {
+    expect_same("client ip: {$label}", $expected, resolve_client_ip($remote, $header, $trusted));
+}
+
+// CSRF: empty or missing on either side never validates.
+expect_same('csrf matching token', true, csrf_token_valid('abc123', 'abc123'));
+foreach ([['', ''], [null, null], [null, ''], ['', 'abc'], ['abc', ''], ['abc', null], ['abc', 'abd'], ['abc', ['abc']]] as $i => [$expected, $supplied]) {
+    expect_same("csrf rejects case {$i}", false, csrf_token_valid($expected, $supplied));
+}
+
+// Lockout times are UTC whatever the PHP timezone.
+$tz_before = date_default_timezone_get();
+$now = 1767225600; // 2026-01-01 00:00:00 UTC
+foreach (['UTC', 'America/Chicago', 'Asia/Tokyo'] as $tz) {
+    date_default_timezone_set($tz);
+    expect_same("lockout active in {$tz}", true, lockout_active('2026-01-01 00:15:00', $now));
+    expect_same("lockout over in {$tz}", false, lockout_active('2025-12-31 23:59:59', $now));
+}
+date_default_timezone_set($tz_before);
+expect_same('no lockout', false, lockout_active(null, $now));
+
+// Durations stay inside what the database can store.
+foreach (['30m', '7d', '1mo', '100y', '1200mo', '36525d'] as $ok) {
+    expect_same("duration {$ok} accepted", true, parse_duration($ok) !== null);
+}
+foreach (['101y', '9999y', '1201mo', '99999999999s', '9999999999y', '99999999999999999999d', '-1d'] as $bad) {
+    expect_same("duration {$bad} rejected", null, parse_duration($bad));
+}
+expect_same('duration seconds', 7 * 86400, parse_duration('7d')['seconds']);
+expect_same('permanent still accepted', true, parse_duration('p')['permanent']);
+
+// Setup key
+$key = str_repeat('k', PBL_SETUP_KEY_MIN);
+expect_same('setup key match', true, setup_key_valid($key, $key));
+foreach ([[$key, ''], [$key, null], [$key, $key . 'x'], ['', ''], [null, null], ['short', 'short'], [$key, [$key]]] as $i => [$configured, $supplied]) {
+    expect_same("setup key rejects case {$i}", false, setup_key_valid($configured, $supplied));
+}
+
+// Version strings agree
+$root = dirname(__DIR__);
+expect_same('version constants agree', PBL_VERSION, PHPBANLIST_VERSION);
+expect_same('build script version', true,
+    strpos((string)file_get_contents($root . '/build-release.sh'), 'VERSION="' . PBL_VERSION . '"') !== false);
+expect_same('README version', true,
+    strpos((string)file_get_contents($root . '/README.txt'), 'Version ' . PBL_VERSION . '.') !== false);
+expect_same('changelog entry', true,
+    strpos((string)file_get_contents($root . '/CHANGELOG.txt'), '[' . PBL_VERSION . '] - ') !== false);
+
 if ($failures) {
     fwrite(STDERR, implode(PHP_EOL, $failures) . PHP_EOL);
     exit(1);
